@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,7 +31,30 @@ func TestNativeDriverRegistration(t *testing.T) {
 	}
 }
 
+func TestNativeConnectorFactoryDoesNotConnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	connector, err := NewConnectorContext(ctx, "dm://user:private-password@127.0.0.1:1?schema=DEDICATED")
+	if err != nil || connector == nil || !nativeDriver.matches(connector.Driver()) {
+		t.Fatalf("factory must not attempt a connection or schema query: %v", err)
+	}
+	cancel()
+	connector, err = NewConnectorContext(ctx, "dm://user:private-password@127.0.0.1:1?schema=DEDICATED")
+	if connector != nil || !errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "private-password") {
+		t.Fatalf("factory did not honor construction cancellation: %v", err)
+	}
+}
+
 func TestNativeHandshakeCancellationClosesSocket(t *testing.T) {
+	testNativeHandshakeCancellationClosesSocket(t, false)
+}
+
+func TestNativeConnectorHandshakeCancellationClosesSocket(t *testing.T) {
+	testNativeHandshakeCancellationClosesSocket(t, true)
+}
+
+func testNativeHandshakeCancellationClosesSocket(t *testing.T, directConnector bool) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,7 +82,23 @@ func TestNativeHandshakeCancellationClosesSocket(t *testing.T) {
 	}()
 	done := make(chan error, 1)
 	go func() {
-		db, err := OpenDBContext(ctx, "dm://user:private-password@"+listener.Addr().String())
+		dsn := "dm://user:private-password@" + listener.Addr().String()
+		if directConnector {
+			construction, cancelConstruction := context.WithCancel(context.Background())
+			connector, err := NewConnectorContext(construction, dsn)
+			cancelConstruction()
+			if err != nil {
+				done <- err
+				return
+			}
+			conn, err := connector.Connect(ctx)
+			if err == nil && conn != nil {
+				_ = conn.Close()
+			}
+			done <- err
+			return
+		}
+		db, err := OpenDBContext(ctx, dsn)
 		if db != nil {
 			_ = db.Close()
 		}

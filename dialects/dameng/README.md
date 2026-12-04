@@ -30,6 +30,24 @@ cancellation behavior. Use the package helpers for the native-driver safeguards
 below. Opening through these helpers without the tag returns
 `ErrNativeUnavailable` before connecting, with no fallback database.
 
+`NewConnectorContext(ctx, dsn)` returns a standard `driver.Connector` for callers
+that need to manage each physical connection before passing it to `sql.OpenDB`.
+The factory validates the URL/schema syntax and native-driver availability; it
+does not dial, query the server, create a schema, or execute DDL. Its context
+bounds construction only. Each later `Connect` uses its own caller context and
+retains the private native connector, serialized handshake, socket cancellation,
+and blocked internal redial safeguards described below. Connection errors have
+a redacted public message while retaining their causes for `errors.Is/As`;
+unwrapped causes may contain credentials and must not be logged indiscriminately.
+
+Unlike `OpenDBContext`, this factory does not check `CURRENT_SCHEMA` on the
+server. `OpenDBContext` checks the first physical connection before returning
+its pool. A caller wrapping the connector must query and verify the selected
+schema on **every** physical connection before exposing it to application SQL,
+and close the connection if verification fails. The caller also owns any
+additional session setup and its lifetime; this API supplies no schema lock or
+migration policy.
+
 ## Names and types
 
 Quoted table and column names preserve their spelling, including case. Raw SQL
