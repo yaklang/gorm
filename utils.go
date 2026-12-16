@@ -137,6 +137,12 @@ func isBlank(value reflect.Value) bool {
 		return value.Uint() == 0
 	case reflect.Float32, reflect.Float64:
 		return value.Float() == 0
+	case reflect.Struct:
+		if value.Type() == reflect.TypeOf(time.Time{}) {
+			// Compare the complete representation, including the location,
+			// without boxing both timestamps for DeepEqual.
+			return value.IsZero()
+		}
 	case reflect.Interface, reflect.Ptr:
 		return value.IsNil()
 	}
