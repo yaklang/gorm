@@ -24,7 +24,7 @@ const (
 
 type batchCreateRow struct {
 	value        interface{}
-	scope        *Scope
+	hookScope    *Scope
 	primaryField *Field
 	columns      []string
 	values       []interface{}
@@ -131,18 +131,46 @@ func (s *DB) createInBatches(value interface{}, size int, save *batchSave) *DB {
 	return txn
 }
 
+// Only a homogeneous slice of structs without create/save hooks can share
+// field wrappers. A hook can retain the scope or any of its fields.
+func canReuseBatchScope(elem reflect.Type) bool {
+	if elem.Kind() == reflect.Ptr {
+		elem = elem.Elem()
+	}
+	if elem.Kind() != reflect.Struct {
+		return false
+	}
+	ptr := reflect.PtrTo(elem)
+	for _, name := range [...]string{"BeforeSave", "BeforeCreate", "AfterCreate", "AfterSave"} {
+		if _, ok := ptr.MethodByName(name); ok {
+			return false
+		}
+	}
+	return true
+}
+
+type batchCreateState struct {
+	txn           *DB
+	now           time.Time
+	save          *batchSave
+	quotedColumns map[string]string
+	scratch       *Scope
+}
+
 // createBatch prepares rows once, then splits them by column shape and the
 // target database's bind-variable limit. Rows with different default/primary
 // key shapes cannot share one VALUES clause without changing Create semantics.
 func createBatch(txn *DB, rv reflect.Value, start, end int, save *batchSave) (int64, error) {
 	rows := make([]*batchCreateRow, 0, end-start)
-	now := txn.nowFunc()
+	state := batchCreateState{txn: txn, now: txn.nowFunc(), save: save}
 	var expectedColumns []string
 	// A single batch uses one dialect. Reuse the quoted form of recurring
 	// column names across rows, including rows that omit a defaulted field.
-	var quotedColumns map[string]string
 	if end-start > 1 {
-		quotedColumns = make(map[string]string)
+		state.quotedColumns = make(map[string]string)
+		if canReuseBatchScope(rv.Type().Elem()) {
+			state.scratch = &Scope{db: txn, Search: &search{}}
+		}
 	}
 	for i := start; i < end; i++ {
 		elem := rv.Index(i)
@@ -151,7 +179,7 @@ func createBatch(txn *DB, rv reflect.Value, start, end int, save *batchSave) (in
 		if isNilBatchElem(elem) {
 			continue
 		}
-		row, err := prepareBatchCreateRow(txn, elem, now, expectedColumns, quotedColumns, save)
+		row, err := state.prepareRow(elem, expectedColumns)
 		if err != nil {
 			return 0, err
 		}
@@ -161,7 +189,7 @@ func createBatch(txn *DB, rv reflect.Value, start, end int, save *batchSave) (in
 
 	var totalRowsAffected int64
 	for groupStart := 0; groupStart < len(rows); {
-		dialect := rows[groupStart].scope.Dialect()
+		dialect := txn.Dialect()
 		maxRows := maxCreateBatchRows(dialect.GetName(), len(rows[groupStart].columns), len(rows)-groupStart)
 		if extension, ok := dialect.(BatchCreateDialect); ok {
 			if limit := extension.BatchCreateMaxRows(); limit > 0 && limit < maxRows {
@@ -194,11 +222,11 @@ func isNilBatchElem(elem reflect.Value) bool {
 	return elem.Kind() == reflect.Ptr && elem.IsNil()
 }
 
-// prepareBatchCreateRow collects one element's column values. A save stamps
+// prepareRow collects one element's column values. A save stamps
 // UpdatedAt on every row (gorm v2's Save does the same) so an update is visible
 // even when the struct was loaded from the database; a plain create only fills
 // a blank one.
-func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedColumns []string, quotedColumns map[string]string, save *batchSave) (*batchCreateRow, error) {
+func (state *batchCreateState) prepareRow(elem reflect.Value, expectedColumns []string) (*batchCreateRow, error) {
 	for elem.Kind() == reflect.Interface {
 		if elem.IsNil() {
 			return nil, fmt.Errorf("gorm: nil interface in CreateInBatches")
@@ -219,39 +247,37 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 		value = elem.Addr().Interface()
 	}
 
-	// Use a lightweight scope that reuses the transaction DB instead of
-	// txn.NewScope(value), which clones the entire DB (dialect recreation
-	// plus a sync.Map Range/Store) for every element. For large batch
-	// inserts this eliminates millions of DB clones / search clones /
-	// dialect allocations (several GB of alloc_space in pprof).
-	//
-	// Safety: the search is empty for INSERT (no WHERE/ORDER/LIMIT/SELECT),
-	// so SelectAttrs()/OmitAttrs()/TableName() all behave as defaults.
-	// Hooks use scope.db (the transaction), not a cloned DB. Each element
-	// still gets its own scope and field storage, and hooks operate on the
-	// element's own value, preserving per-element isolation.
-	scope := &Scope{
-		db:     txn,
-		Value:  value,
-		Search: &search{},
-	}
-	if !scope.HasError() {
-		scope.CallMethod("BeforeSave")
-	}
-	if !scope.HasError() {
-		scope.CallMethod("BeforeCreate")
+	scope := state.scratch
+	if scope != nil {
+		scope.Value = value
+		// The first row initializes the wrappers lazily via Fields.
+		// Rebind each one before inspecting timestamps or defaults.
+		model := scope.IndirectValue()
+		for i := range scope.fieldStorage {
+			field := &scope.fieldStorage[i]
+			*field = field.StructField.bindField(model)
+		}
+	} else {
+		// Keep each hook's own scope and search while sharing the transaction.
+		scope = &Scope{db: state.txn, Value: value, Search: &search{}}
+		if !scope.HasError() {
+			scope.CallMethod("BeforeSave")
+		}
+		if !scope.HasError() {
+			scope.CallMethod("BeforeCreate")
+		}
 	}
 	if scope.HasError() {
 		return nil, scope.db.Error
 	}
 
 	if field, ok := scope.FieldByName("CreatedAt"); ok && field.IsBlank {
-		if err := field.Set(now); err != nil {
+		if err := field.Set(state.now); err != nil {
 			return nil, err
 		}
 	}
-	if field, ok := scope.FieldByName("UpdatedAt"); ok && (save != nil || field.IsBlank) {
-		if err := field.Set(now); err != nil {
+	if field, ok := scope.FieldByName("UpdatedAt"); ok && (state.save != nil || field.IsBlank) {
+		if err := field.Set(state.now); err != nil {
 			return nil, err
 		}
 	}
@@ -263,17 +289,16 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 	}
 	row := &batchCreateRow{
 		value:  value,
-		scope:  scope,
 		values: make([]interface{}, 0, valueCapacity),
 	}
 	columnsMatch := expectedColumns != nil
 	columnIndex := 0
 	appendColumn := func(name string, value interface{}) {
-		column, ok := quotedColumns[name]
+		column, ok := state.quotedColumns[name]
 		if !ok {
 			column = scope.Quote(name)
-			if quotedColumns != nil {
-				quotedColumns[name] = column
+			if state.quotedColumns != nil {
+				state.quotedColumns[name] = column
 			}
 		}
 		if columnsMatch && (columnIndex >= len(expectedColumns) || expectedColumns[columnIndex] != column) {
@@ -288,7 +313,7 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 	}
 
 	for _, field := range fields {
-		if field.IsPrimaryKey {
+		if field.IsPrimaryKey && state.save == nil {
 			row.primaryField = field
 		}
 		if !scope.changeableField(field) {
@@ -300,11 +325,11 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 			}
 			// A save keyed on a natural key never writes the primary key: the
 			// database assigns it on insert and keeps it on update.
-			if save != nil && field.IsPrimaryKey && !save.keepsPrimaryKey(field) {
+			if state.save != nil && field.IsPrimaryKey && !state.save.keepsPrimaryKey(field) {
 				continue
 			}
 			if !field.IsPrimaryKey || !field.IsBlank {
-				appendColumn(field.DBName, field.Field.Interface())
+				appendColumn(field.DBName, batchFieldValue(field.Field))
 			}
 			continue
 		}
@@ -323,7 +348,33 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 			row.columns = append(row.columns, expectedColumns[:columnIndex]...)
 		}
 	}
+	if state.scratch == nil {
+		row.hookScope = scope
+	} else if row.primaryField != nil {
+		// ID assignment happens after all rows have been prepared.
+		primary := *row.primaryField
+		row.primaryField = &primary
+	}
 	return row, nil
+}
+
+// Interface copies addressable fields into fresh storage. Boxing common
+// scalar values directly lets Go reuse small integer and boolean values.
+// Match exact types so named fields keep their methods (e.g. driver.Valuer).
+func batchFieldValue(v reflect.Value) interface{} {
+	switch v.Type() {
+	case reflect.TypeOf(false):
+		return v.Bool()
+	case reflect.TypeOf(int(0)):
+		return int(v.Int())
+	case reflect.TypeOf(int64(0)):
+		return v.Int()
+	case reflect.TypeOf(uint(0)):
+		return uint(v.Uint())
+	case reflect.TypeOf(uint64(0)):
+		return v.Uint()
+	}
+	return v.Interface()
 }
 
 func executeBatchCreateRows(txn *DB, rows []*batchCreateRow, save *batchSave) (int64, error) {
@@ -467,14 +518,17 @@ func executeBatchCreateRows(txn *DB, rows []*batchCreateRow, save *batchSave) (i
 		}
 	}
 	for _, row := range rows {
-		if !row.scope.HasError() {
-			row.scope.CallMethod("AfterCreate")
+		if row.hookScope == nil {
+			continue
 		}
-		if !row.scope.HasError() {
-			row.scope.CallMethod("AfterSave")
+		if !row.hookScope.HasError() {
+			row.hookScope.CallMethod("AfterCreate")
 		}
-		if row.scope.HasError() {
-			return rowsAffected, row.scope.db.Error
+		if !row.hookScope.HasError() {
+			row.hookScope.CallMethod("AfterSave")
+		}
+		if row.hookScope.HasError() {
+			return rowsAffected, row.hookScope.db.Error
 		}
 	}
 	return rowsAffected, nil
