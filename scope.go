@@ -122,14 +122,7 @@ func (scope *Scope) Fields() []*Field {
 		for index, structField := range structFields {
 			field := &scope.fieldStorage[index]
 			if isStruct {
-				fieldValue := indirectScopeValue
-				for _, name := range structField.Names {
-					if fieldValue.Kind() == reflect.Ptr && fieldValue.IsNil() {
-						fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
-					}
-					fieldValue = reflect.Indirect(fieldValue).FieldByName(name)
-				}
-				*field = Field{StructField: structField, Field: fieldValue, IsBlank: isBlank(fieldValue)}
+				*field = structField.bindField(indirectScopeValue)
 			} else {
 				*field = Field{StructField: structField, IsBlank: true}
 			}
@@ -139,6 +132,23 @@ func (scope *Scope) Fields() []*Field {
 	}
 
 	return *scope.fields
+}
+
+func (structField *StructField) bindField(indirectScopeValue reflect.Value) Field {
+	fieldValue := indirectScopeValue
+	// Direct fields already have a resolved position in the model.
+	// Embedded paths still need the pointer initialization below.
+	if len(structField.Names) == 1 && len(structField.Struct.Index) == 1 && structField.Names[0] == structField.Struct.Name {
+		fieldValue = fieldValue.Field(structField.Struct.Index[0])
+	} else {
+		for _, name := range structField.Names {
+			if fieldValue.Kind() == reflect.Ptr && fieldValue.IsNil() {
+				fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
+			}
+			fieldValue = reflect.Indirect(fieldValue).FieldByName(name)
+		}
+	}
+	return Field{StructField: structField, Field: fieldValue, IsBlank: isBlank(fieldValue)}
 }
 
 // FieldByName find `gorm.Field` with field name or db name

@@ -156,10 +156,9 @@ func (scope *Scope) GetModelStruct() *ModelStruct {
 }
 
 func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *ModelStruct {
-	var modelStruct ModelStruct
 	// Scope value can't be nil
 	if scope.Value == nil {
-		return &modelStruct
+		return &ModelStruct{}
 	}
 
 	reflectType := reflect.ValueOf(scope.Value).Type()
@@ -169,7 +168,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 
 	// Scope value need to be a struct
 	if reflectType.Kind() != reflect.Struct {
-		return &modelStruct
+		return &ModelStruct{}
 	}
 
 	// Get Cached model struct
@@ -188,7 +187,7 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 		return value.(*ModelStruct)
 	}
 
-	modelStruct.ModelType = reflectType
+	modelStruct := ModelStruct{ModelType: reflectType}
 
 	// Get all fields
 	for i := 0; i < reflectType.NumField(); i++ {
