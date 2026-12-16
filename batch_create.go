@@ -138,6 +138,12 @@ func createBatch(txn *DB, rv reflect.Value, start, end int, save *batchSave) (in
 	rows := make([]*batchCreateRow, 0, end-start)
 	now := txn.nowFunc()
 	var expectedColumns []string
+	// A single batch uses one dialect. Reuse the quoted form of recurring
+	// column names across rows, including rows that omit a defaulted field.
+	var quotedColumns map[string]string
+	if end-start > 1 {
+		quotedColumns = make(map[string]string)
+	}
 	for i := start; i < end; i++ {
 		elem := rv.Index(i)
 		// Nil pointers and interfaces are not rows. Skip them for both insert and
@@ -145,7 +151,7 @@ func createBatch(txn *DB, rv reflect.Value, start, end int, save *batchSave) (in
 		if isNilBatchElem(elem) {
 			continue
 		}
-		row, err := prepareBatchCreateRow(txn, elem, now, expectedColumns, save)
+		row, err := prepareBatchCreateRow(txn, elem, now, expectedColumns, quotedColumns, save)
 		if err != nil {
 			return 0, err
 		}
@@ -192,7 +198,7 @@ func isNilBatchElem(elem reflect.Value) bool {
 // UpdatedAt on every row (gorm v2's Save does the same) so an update is visible
 // even when the struct was loaded from the database; a plain create only fills
 // a blank one.
-func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedColumns []string, save *batchSave) (*batchCreateRow, error) {
+func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedColumns []string, quotedColumns map[string]string, save *batchSave) (*batchCreateRow, error) {
 	for elem.Kind() == reflect.Interface {
 		if elem.IsNil() {
 			return nil, fmt.Errorf("gorm: nil interface in CreateInBatches")
@@ -262,7 +268,14 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 	}
 	columnsMatch := expectedColumns != nil
 	columnIndex := 0
-	appendColumn := func(column string, value interface{}) {
+	appendColumn := func(name string, value interface{}) {
+		column, ok := quotedColumns[name]
+		if !ok {
+			column = scope.Quote(name)
+			if quotedColumns != nil {
+				quotedColumns[name] = column
+			}
+		}
 		if columnsMatch && (columnIndex >= len(expectedColumns) || expectedColumns[columnIndex] != column) {
 			row.columns = append(row.columns, expectedColumns[:columnIndex]...)
 			columnsMatch = false
@@ -291,14 +304,14 @@ func prepareBatchCreateRow(txn *DB, elem reflect.Value, now time.Time, expectedC
 				continue
 			}
 			if !field.IsPrimaryKey || !field.IsBlank {
-				appendColumn(scope.Quote(field.DBName), field.Field.Interface())
+				appendColumn(field.DBName, field.Field.Interface())
 			}
 			continue
 		}
 		if field.Relationship != nil && field.Relationship.Kind == "belongs_to" {
 			for _, foreignKey := range field.Relationship.ForeignDBNames {
 				if foreignField, ok := scope.FieldByName(foreignKey); ok && !scope.changeableField(foreignField) {
-					appendColumn(scope.Quote(foreignField.DBName), foreignField.Field.Interface())
+					appendColumn(foreignField.DBName, foreignField.Field.Interface())
 				}
 			}
 		}
@@ -378,7 +391,11 @@ func executeBatchCreateRows(txn *DB, rows []*batchCreateRow, save *batchSave) (i
 			addExtraSpaceIfExist(extraOption),
 		))
 	} else {
+		// Each ordinary field contributes one value and a three-byte $$$
+		// placeholder. Expressions and numbered dialects may still grow.
+		scope.SQLVars = make([]interface{}, 0, len(rows)*len(columns))
 		var placeholders strings.Builder
+		placeholders.Grow(len(rows)*(len(columns)*4+2) - 1)
 		var sourceValues [][]string
 		if fullSave != nil {
 			sourceValues = make([][]string, 0, len(rows))

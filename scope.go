@@ -123,11 +123,17 @@ func (scope *Scope) Fields() []*Field {
 			field := &scope.fieldStorage[index]
 			if isStruct {
 				fieldValue := indirectScopeValue
-				for _, name := range structField.Names {
-					if fieldValue.Kind() == reflect.Ptr && fieldValue.IsNil() {
-						fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
+				// Direct fields already have a resolved position in the model.
+				// Embedded paths still need the pointer initialization below.
+				if len(structField.Names) == 1 && len(structField.Struct.Index) == 1 && structField.Names[0] == structField.Struct.Name {
+					fieldValue = fieldValue.Field(structField.Struct.Index[0])
+				} else {
+					for _, name := range structField.Names {
+						if fieldValue.Kind() == reflect.Ptr && fieldValue.IsNil() {
+							fieldValue.Set(reflect.New(fieldValue.Type().Elem()))
+						}
+						fieldValue = reflect.Indirect(fieldValue).FieldByName(name)
 					}
-					fieldValue = reflect.Indirect(fieldValue).FieldByName(name)
 				}
 				*field = Field{StructField: structField, Field: fieldValue, IsBlank: isBlank(fieldValue)}
 			} else {
